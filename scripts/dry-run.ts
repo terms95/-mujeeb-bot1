@@ -22,7 +22,7 @@ import {
   type ModelTransportContext,
 } from '../server/aiClient.ts';
 import { buildCommentPrompt, buildSystemPrompt } from '../server/prompt.ts';
-import { shouldSendPostImage } from '../server/aiEngine.ts';
+import { parseAiJsonPayload, shouldSendPostImage } from '../server/aiEngine.ts';
 import { matchCommentAgainstRules, processIncomingComment } from '../server/replyEngine.ts';
 import type { StoreData } from '../server/store.ts';
 import type { AutoReplyRule } from '../src/types/facebook.ts';
@@ -422,7 +422,11 @@ async function main(): Promise<void> {
       'صورة المنشور بتتبعت لما التعليق بيشاور عليها',
       shouldSendPostImage('auto', { postMessage: 'شوف الصورة دي وحل اللغز', commentText: 'الصورة دي صعبة' }),
     ],
-    ['حد الرد الافتراضي ٤٠٠ توكن', getAiMaxOutputTokens() === 400],
+    ['حد الرد الافتراضي ٩٠٠ توكن', getAiMaxOutputTokens() === 900],
+    ['نص إنجليزي مقطوع مش بيتقبل كرد', parseAiJsonPayload('Here is the', false) === null],
+    ['JSON مقطوع مش بيتقبل كرد', parseAiJsonPayload('{"publicReply":"تم', false) === null],
+    ['رد عربي صريح من غير JSON بيتقبل', (parseAiJsonPayload('رد عربي جميل', false)?.publicReply || '') === 'رد عربي جميل'],
+    ['JSON سليم بيتقبل', (parseAiJsonPayload('{"publicReply":"تمام يا صاحبي"}', false)?.publicReply || '') === 'تمام يا صاحبي'],
     ['لما مزود يقرب يخلص الطلبات تتحول للمزود التاني', poolUsedSecondProvider],
   ];
 

@@ -58,7 +58,7 @@ async function fetchImagePart(imageUrl?: string): Promise<ModelPart | null> {
   }
 }
 
-function parseAiJsonPayload(
+export function parseAiJsonPayload(
   rawText: string,
   wantPrivateReply: boolean
 ): { publicReply: string; privateReply: string } | null {
@@ -99,8 +99,11 @@ function parseAiJsonPayload(
     if (sliced) return sliced;
   }
 
-  // لو الموديل رجع نص عربي صريح بدل JSON، نستخدمه زي ما هو
-  if (!cleaned.startsWith('{') && cleaned.length >= 2) {
+  // لو الموديل رجع نص عربي صريح بدل JSON: نقبله بشرطين — إنه عربي فعلًا،
+  // وإنه مش جزء من JSON مقطوع. أي نص إنجليزي أو مقطوع بيترفض، والتعليق يتأجل.
+  const arabicLetters = (cleaned.match(/[\u0621-\u064A]/g) || []).length;
+  const looksLikeBrokenJson = /"publicReply"|"privateReply"/.test(cleaned);
+  if (!cleaned.startsWith('{') && !looksLikeBrokenJson && arabicLetters >= 2) {
     return { publicReply: cleaned.slice(0, 600), privateReply: '' };
   }
 

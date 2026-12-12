@@ -342,7 +342,8 @@ export function getAiMaxAttempts(): number {
 export function getAiMaxOutputTokens(): number {
   const raw = Number(process.env.AI_MAX_OUTPUT_TOKENS);
   if (Number.isFinite(raw) && raw >= 64 && raw <= 8192) return Math.round(raw);
-  return 400;
+  // ٩٠٠ كفاية لرد قصير + توكنز التفكير، ومن غير ما يقطع الـJSON في النص
+  return 900;
 }
 
 export interface AiUsageTotals {
