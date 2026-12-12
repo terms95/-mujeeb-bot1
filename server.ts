@@ -1357,6 +1357,7 @@ function buildAiStatusPayload(store: StoreData) {
       list: keyStatus.keys,
     },
     deferredCount,
+    providers: keyStatus.providers,
     imagePolicy: getImagePolicy(),
     maxOutputTokens: getAiMaxOutputTokens(),
     usage: getAiUsageTotals(),
