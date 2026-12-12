@@ -352,6 +352,21 @@ async function main(): Promise<void> {
       .join(' · ')}`
   );
   const poolUsedSecondProvider = (callLog[callLog.length - 1]?.key || '').includes('Groq');
+
+  // ٨: لف المفاتيح جوه المزود الواحد
+  process.env.AI_PROVIDERS = 'groq';
+  process.env.GROQ_API_KEYS = 'dry_run_groq_key_aaaaaaaaaaaa,dry_run_groq_key_bbbbbbbbbbbb';
+  process.env.GROQ_RPD = '1000';
+  const beforeRotation = callLog.length;
+  await runComment({ title: 'لف المفاتيح ١', commentId: 'c_rot1', commentText: '١١', store });
+  await runComment({ title: 'لف المفاتيح ٢', commentId: 'c_rot2', commentText: '١٢', store });
+  const rotationKeys = new Set(callLog.slice(beforeRotation).map((entry) => entry.key));
+  const keysRotateInsideProvider = rotationKeys.size > 1;
+  delete process.env.AI_PROVIDERS;
+  delete process.env.GROQ_API_KEYS;
+  delete process.env.GROQ_RPD;
+  resetAiKeyCooldowns();
+
   delete process.env.AI_PROVIDERS;
   delete process.env.GEMINI_RPD;
   delete process.env.GROQ_API_KEYS;
@@ -428,6 +443,7 @@ async function main(): Promise<void> {
     ['رد عربي صريح من غير JSON بيتقبل', (parseAiJsonPayload('رد عربي جميل', false)?.publicReply || '') === 'رد عربي جميل'],
     ['JSON سليم بيتقبل', (parseAiJsonPayload('{"publicReply":"تمام يا صاحبي"}', false)?.publicReply || '') === 'تمام يا صاحبي'],
     ['لما مزود يقرب يخلص الطلبات تتحول للمزود التاني', poolUsedSecondProvider],
+    ['المفاتيح بتلف جوه المزود الواحد', keysRotateInsideProvider],
   ];
 
   let allPassed = true;

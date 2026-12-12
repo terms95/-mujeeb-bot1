@@ -94,6 +94,7 @@ interface ProviderState {
   rpm: number;
   rpd: number;
   keys: KeyState[];
+  cursor: number;
   minuteStart: number;
   minuteCount: number;
   dayKey: string;
@@ -250,6 +251,7 @@ function buildPool(): ProviderState[] {
         failures: 0,
         successCount: 0,
       })),
+      cursor: 0,
       minuteStart: 0,
       minuteCount: 0,
       dayKey: utcDayKey(runtime.now()),
@@ -420,32 +422,51 @@ interface Candidate {
   key: KeyState;
 }
 
+/** لف المفاتيح جوه المزود الواحد (round-robin) قبل ما نروح لمزود تاني. */
+function pickKeyRoundRobin(
+  provider: ProviderState,
+  exclude: Set<string>,
+  nowMs: number
+): KeyState | null {
+  const list = provider.keys;
+  if (list.length === 0) return null;
+  for (let step = 0; step < list.length; step += 1) {
+    const index = (provider.cursor + step) % list.length;
+    const key = list[index];
+    if (!isKeyAvailable(key, nowMs)) continue;
+    if (exclude.has(`${provider.name}#${key.index}`)) continue;
+    provider.cursor = (index + 1) % list.length;
+    return key;
+  }
+  return null;
+}
+
 /**
- * اختيار المزود: اللي عنده أعلى نسبة سعة متبقية (توزيع الأحمال بين المزودين)،
- * وبعدها الأولوية بترتيب AI_PROVIDERS. المزود اللي خلص أو قرب يخلص بيتخطى.
+ * اختيار المزود.
+ * AI_ROUTING=priority (الافتراضي): أول مزود في AI_PROVIDERS عنده مفتاح متاح — يعني
+ *   المفاتيح بتلف جوه المزود الأول، ولو كله وقع أو قرب يخلص بنروح للي بعده.
+ * AI_ROUTING=balanced: المزود اللي سعته المتبقية أعلى (توزيع أحمال).
  */
 function pickCandidate(exclude: Set<string>, nowMs: number): Candidate | null {
   const rawSwitch = Number(process.env.AI_PROVIDER_SWITCH_AT);
   const switchAt =
     Number.isFinite(rawSwitch) && rawSwitch >= 0 && rawSwitch <= 1 ? rawSwitch : 0.1;
+  const routing = (process.env.AI_ROUTING || 'priority').trim().toLowerCase();
+  const balanced = routing === 'balanced';
 
-  let best: Candidate | null = null;
-  let bestScore = -1;
+  const ready: Array<{ provider: ProviderState; key: KeyState; remaining: number }> = [];
 
   for (const provider of getPool()) {
-    const availableKey = provider.keys.find(
-      (key) => isKeyAvailable(key, nowMs) && !exclude.has(`${provider.name}#${key.index}`)
-    );
-    if (!availableKey) continue;
+    const key = pickKeyRoundRobin(provider, exclude, nowMs);
+    if (!key) continue;
     const remaining = providerRemaining(provider, nowMs);
     if (remaining <= switchAt) continue;
-    if (remaining > bestScore) {
-      bestScore = remaining;
-      best = { provider, key: availableKey };
-    }
+    ready.push({ provider, key, remaining });
   }
 
-  return best;
+  if (ready.length === 0) return null;
+  if (balanced) ready.sort((a, b) => b.remaining - a.remaining);
+  return { provider: ready[0].provider, key: ready[0].key };
 }
 
 function nextAvailability(nowMs: number): number {
