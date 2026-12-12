@@ -71,10 +71,13 @@ export function resetAiRuntime(): void {
 /* المفاتيح                                                            */
 /* ------------------------------------------------------------------ */
 
+export type ProviderKind = 'gemini' | 'openai';
+
 interface KeyState {
   index: number;
   label: string;
   apiKey: string;
+  provider: string;
   cooldownUntil: number;
   disabledUntil: number;
   lastError?: string;
@@ -82,59 +85,242 @@ interface KeyState {
   successCount: number;
 }
 
-let keys: KeyState[] = [];
-let keysSignature = '';
-let cursor = 0;
+interface ProviderState {
+  name: string;
+  label: string;
+  kind: ProviderKind;
+  baseUrl?: string;
+  models: string[];
+  rpm: number;
+  rpd: number;
+  keys: KeyState[];
+  minuteStart: number;
+  minuteCount: number;
+  dayKey: string;
+  dayCount: number;
+  requests: number;
+  successCount: number;
+  lastError?: string;
+}
+
+let pool: ProviderState[] = [];
+let poolSignature = '';
 const clients = new Map<string, GoogleGenAI>();
 
 const PLACEHOLDER_KEYS = new Set(['MY_GEMINI_API_KEY', 'YOUR_API_KEY', 'GEMINI_API_KEY']);
 
-function readKeyList(): string[] {
-  const raw = [process.env.GEMINI_API_KEYS, process.env.GEMINI_API_KEY]
-    .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
-    .join('\n');
-
-  const parts = raw
-    .split(/[\s,;]+/)
-    .map((value) => value.trim())
-    .filter((value) => value.length >= 10 && !PLACEHOLDER_KEYS.has(value));
-
-  return Array.from(new Set(parts));
+interface KnownProvider {
+  kind: ProviderKind;
+  label: string;
+  baseUrl?: string;
+  models: string[];
+  rpm: number;
+  rpd: number;
 }
 
-function loadKeys(): KeyState[] {
-  const list = readKeyList();
-  const signature = list.join('|');
-  if (signature !== keysSignature) {
-    keysSignature = signature;
-    cursor = 0;
-    clients.clear();
-    keys = list.map((apiKey, index) => ({
-      index,
-      label: `مفتاح ${index + 1}`,
-      apiKey,
-      cooldownUntil: 0,
-      disabledUntil: 0,
-      failures: 0,
-      successCount: 0,
-    }));
+/**
+ * المزودين المعروفين وأرقامهم الافتراضية.
+ * الأرقام دي تقديرية من صفحات المزودين الرسمية، وبتتظبط من متغيرات البيئة
+ * (<NAME>_RPM و <NAME>_RPD) عشان تتطابق مع حسابك الحقيقي.
+ */
+const KNOWN_PROVIDERS: Record<string, KnownProvider> = {
+  gemini: { kind: 'gemini', label: 'Gemini', models: [], rpm: 0, rpd: 0 },
+  groq: {
+    kind: 'openai',
+    label: 'Groq',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    models: ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b'],
+    rpm: 30,
+    rpd: 1000,
+  },
+  openrouter: {
+    kind: 'openai',
+    label: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    models: [],
+    rpm: 20,
+    rpd: 50,
+  },
+  cerebras: {
+    kind: 'openai',
+    label: 'Cerebras',
+    baseUrl: 'https://api.cerebras.ai/v1',
+    models: ['qwen-3.8-27b'],
+    rpm: 5,
+    rpd: 0,
+  },
+  mistral: {
+    kind: 'openai',
+    label: 'Mistral',
+    baseUrl: 'https://api.mistral.ai/v1',
+    models: ['mistral-small-latest'],
+    rpm: 0,
+    rpd: 0,
+  },
+};
+
+function envValue(...names: string[]): string {
+  for (const name of names) {
+    const value = process.env[name];
+    if (typeof value === 'string' && value.trim().length > 0) return value.trim();
   }
-  return keys;
+  return '';
+}
+
+function splitList(raw: string): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .split(/[\s,;]+/)
+        .map((value) => value.trim())
+        .filter((value) => value.length > 0 && !PLACEHOLDER_KEYS.has(value))
+    )
+  );
+}
+
+function readProviderKeys(name: string): string[] {
+  const upper = name.toUpperCase();
+  const raw = [envValue(`${upper}_API_KEYS`, `${upper}_API_KEY`)];
+  if (name === 'gemini') {
+    raw.push(envValue('GEMINI_API_KEYS', 'GEMINI_API_KEY'));
+  }
+  return splitList(raw.filter(Boolean).join('\n')).filter((value) => value.length >= 8);
+}
+
+function readProviderModels(name: string, known: KnownProvider | undefined): string[] {
+  const upper = name.toUpperCase();
+  const fromEnv = splitList(envValue(`${upper}_MODELS`, `${upper}_MODEL`).replace(/[\s,;]+/g, ','));
+  if (name === 'gemini') {
+    const fallback = splitList(envValue('GEMINI_MODEL_FALLBACK').replace(/[\s,;]+/g, ','));
+    const primary = envValue('GEMINI_MODEL') || 'gemini-4-hydrogen';
+    const merged = Array.from(new Set([primary, ...fallback, ...fromEnv]));
+    return merged.filter(Boolean);
+  }
+  if (fromEnv.length > 0) return fromEnv;
+  return known?.models ? [...known.models] : [];
+}
+
+function numericEnv(name: string, fallback: number): number {
+  const raw = Number(process.env[name]);
+  if (Number.isFinite(raw) && raw >= 0) return Math.round(raw);
+  return fallback;
+}
+
+function utcDayKey(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function buildPool(): ProviderState[] {
+  const order = splitList(envValue('AI_PROVIDERS').replace(/[\s,;]+/g, ',')) as string[];
+  const names = order.length > 0 ? order : ['gemini'];
+  const built: ProviderState[] = [];
+
+  for (const name of names) {
+    const upper = name.toUpperCase();
+    const known = KNOWN_PROVIDERS[name];
+    if (envValue(`${upper}_ENABLED`).toLowerCase() === 'false') continue;
+
+    const keys = readProviderKeys(name);
+    const baseUrl = envValue(`${upper}_BASE_URL`) || known?.baseUrl || '';
+    const kindRaw = envValue(`${upper}_KIND`).toLowerCase();
+    const kind: ProviderKind =
+      kindRaw === 'gemini' || kindRaw === 'openai'
+        ? (kindRaw as ProviderKind)
+        : known?.kind || (name === 'gemini' ? 'gemini' : 'openai');
+    const models = readProviderModels(name, known);
+    if (keys.length === 0 || models.length === 0) continue;
+    if (kind === 'openai' && !baseUrl) continue;
+
+    const label = known?.label || name;
+    built.push({
+      name,
+      label,
+      kind,
+      baseUrl: baseUrl || undefined,
+      models,
+      rpm: numericEnv(`${upper}_RPM`, known?.rpm ?? 0),
+      rpd: numericEnv(`${upper}_RPD`, known?.rpd ?? 0),
+      keys: keys.map((apiKey, index) => ({
+        index,
+        label: `${label} مفتاح ${index + 1}`,
+        apiKey,
+        provider: name,
+        cooldownUntil: 0,
+        disabledUntil: 0,
+        failures: 0,
+        successCount: 0,
+      })),
+      minuteStart: 0,
+      minuteCount: 0,
+      dayKey: utcDayKey(runtime.now()),
+      dayCount: 0,
+      requests: 0,
+      successCount: 0,
+    });
+  }
+
+  return built;
+}
+
+function getPool(): ProviderState[] {
+  const signature = JSON.stringify(
+    (envValue('AI_PROVIDERS') || 'gemini') +
+      '|' +
+      Object.keys(process.env)
+        .filter((key) => /_API_KEYS?$|_MODELS?$|_RPM$|_RPD$|_BASE_URL$|_KIND$|_ENABLED$/.test(key))
+        .sort()
+        .map((key) => `${key}=${process.env[key]}`)
+        .join('&')
+  );
+
+  if (signature !== poolSignature) {
+    const previous = new Map(pool.map((entry) => [entry.name, entry]));
+    poolSignature = signature;
+    clients.clear();
+    pool = buildPool();
+    // نحافظ على عدّادات اليوم لما البناء يتكرر
+    for (const entry of pool) {
+      const old = previous.get(entry.name);
+      if (!old) continue;
+      if (old.dayKey === entry.dayKey) {
+        entry.dayCount = old.dayCount;
+        entry.requests = old.requests;
+        entry.successCount = old.successCount;
+        entry.minuteStart = old.minuteStart;
+        entry.minuteCount = old.minuteCount;
+        entry.lastError = old.lastError;
+        entry.keys.forEach((key, index) => {
+          const oldKey = old.keys[index];
+          if (!oldKey || oldKey.apiKey !== key.apiKey) return;
+          key.cooldownUntil = oldKey.cooldownUntil;
+          key.disabledUntil = oldKey.disabledUntil;
+          key.failures = oldKey.failures;
+          key.successCount = oldKey.successCount;
+          key.lastError = oldKey.lastError;
+        });
+      }
+    }
+  }
+  return pool;
+}
+
+function allKeys(): KeyState[] {
+  return getPool().flatMap((provider) => provider.keys);
 }
 
 export function isAiConfigured(): boolean {
-  return loadKeys().length > 0;
+  return getPool().some((provider) => provider.keys.length > 0);
 }
 
 export function getAiModel(): string {
+  const first = getPool()[0];
+  if (first && first.models.length > 0) return first.models[0];
   return process.env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
 }
 
 export function getAiFallbackModels(): string[] {
-  return (process.env.GEMINI_MODEL_FALLBACK || '')
-    .split(/[\s,;]+/)
-    .map((value) => value.trim())
-    .filter(Boolean);
+  const first = getPool()[0];
+  return first ? first.models.slice(1) : [];
 }
 
 export function getAiTimeoutMs(): number {
@@ -202,33 +388,71 @@ function getClient(key: KeyState): GoogleGenAI {
   return client;
 }
 
-function isAvailable(key: KeyState, nowMs: number): boolean {
+function isKeyAvailable(key: KeyState, nowMs: number): boolean {
   return key.disabledUntil <= nowMs && key.cooldownUntil <= nowMs;
 }
 
-function nextAvailableAt(nowMs: number): number {
-  const times = keys
+function rollProviderWindows(provider: ProviderState, nowMs: number): void {
+  if (nowMs - provider.minuteStart >= 60_000) {
+    provider.minuteStart = nowMs;
+    provider.minuteCount = 0;
+  }
+  const today = utcDayKey(nowMs);
+  if (today !== provider.dayKey) {
+    provider.dayKey = today;
+    provider.dayCount = 0;
+  }
+}
+
+/** نسبة السعة المتبقية عند المزود (١ = فاضي تمامًا، ٠ = خلص). */
+function providerRemaining(provider: ProviderState, nowMs: number): number {
+  rollProviderWindows(provider, nowMs);
+  const parts: number[] = [];
+  if (provider.rpd > 0) parts.push(1 - provider.dayCount / provider.rpd);
+  if (provider.rpm > 0) parts.push(1 - provider.minuteCount / provider.rpm);
+  if (parts.length === 0) return 1;
+  return Math.max(0, Math.min(...parts));
+}
+
+interface Candidate {
+  provider: ProviderState;
+  key: KeyState;
+}
+
+/**
+ * اختيار المزود: اللي عنده أعلى نسبة سعة متبقية (توزيع الأحمال بين المزودين)،
+ * وبعدها الأولوية بترتيب AI_PROVIDERS. المزود اللي خلص أو قرب يخلص بيتخطى.
+ */
+function pickCandidate(exclude: Set<string>, nowMs: number): Candidate | null {
+  const rawSwitch = Number(process.env.AI_PROVIDER_SWITCH_AT);
+  const switchAt =
+    Number.isFinite(rawSwitch) && rawSwitch >= 0 && rawSwitch <= 1 ? rawSwitch : 0.1;
+
+  let best: Candidate | null = null;
+  let bestScore = -1;
+
+  for (const provider of getPool()) {
+    const availableKey = provider.keys.find(
+      (key) => isKeyAvailable(key, nowMs) && !exclude.has(`${provider.name}#${key.index}`)
+    );
+    if (!availableKey) continue;
+    const remaining = providerRemaining(provider, nowMs);
+    if (remaining <= switchAt) continue;
+    if (remaining > bestScore) {
+      bestScore = remaining;
+      best = { provider, key: availableKey };
+    }
+  }
+
+  return best;
+}
+
+function nextAvailability(nowMs: number): number {
+  const times = allKeys()
     .map((key) => Math.max(key.disabledUntil, key.cooldownUntil))
     .filter((time) => time > nowMs);
   if (times.length === 0) return nowMs;
   return Math.min(...times);
-}
-
-function pickKey(exclude: Set<number>): KeyState | null {
-  const list = loadKeys();
-  const nowMs = runtime.now();
-  if (list.length === 0) return null;
-
-  for (let step = 0; step < list.length; step += 1) {
-    const index = (cursor + step) % list.length;
-    const key = list[index];
-    if (exclude.has(key.index)) continue;
-    if (!isAvailable(key, nowMs)) continue;
-    cursor = (index + 1) % list.length;
-    return key;
-  }
-
-  return null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -353,6 +577,8 @@ export interface ModelTransportContext {
   keyLabel: string;
   timeoutMs: number;
   thinkingLevel: ThinkingLevel;
+  /** اسم المزود: gemini | groq | openrouter | ... */
+  provider?: string;
 }
 
 export type ModelTransport = (request: ModelRequest, context: ModelTransportContext) => Promise<string>;
@@ -398,6 +624,99 @@ async function realGenerate(
   return response.text ?? '';
 }
 
+/**
+ * نداء أي مزود متوافق مع OpenAI (Groq، OpenRouter، Cerebras، Mistral...).
+ * نفس شكل الطلب، والفرق بس في العنوان والمفتاح.
+ */
+async function openAiGenerate(
+  request: ModelRequest,
+  context: ModelTransportContext,
+  key: KeyState,
+  provider: ProviderState
+): Promise<string> {
+  const base = (provider.baseUrl || '').replace(/\/+$/, '');
+  if (!base) {
+    throw new AiCallError('request', `مفيش عنوان API متظبط للمزود ${provider.name}`, {
+      keyLabel: key.label,
+    });
+  }
+
+  const userContent: Array<Record<string, unknown>> = [];
+  for (const part of request.parts) {
+    if (part.text) {
+      userContent.push({ type: 'text', text: part.text });
+    } else if (part.inlineData) {
+      userContent.push({
+        type: 'image_url',
+        image_url: { url: `data:${part.inlineData.mimeType};base64,${part.inlineData.data}` },
+      });
+    }
+  }
+
+  const systemInstruction =
+    `${request.systemInstruction}\n\n` +
+    'أرجع JSON صالح بس، فيه المفتاحين publicReply و privateReply، من غير أي كلام برّاهم.';
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), context.timeoutMs);
+  try {
+    const res = await fetch(`${base}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${key.apiKey}`,
+        ...(provider.name === 'openrouter'
+          ? { 'HTTP-Referer': 'https://mujeeb-bot1.ethiodeploy.app', 'X-Title': 'Mujeeb' }
+          : {}),
+      },
+      body: JSON.stringify({
+        model: context.model,
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: userContent },
+        ],
+        temperature: 0.7,
+        max_tokens: request.maxOutputTokens ?? getAiMaxOutputTokens(),
+        response_format: { type: 'json_object' },
+      }),
+      signal: controller.signal,
+    });
+
+    const raw = await res.text();
+    if (!res.ok) {
+      const retryAfterHeader = Number(res.headers.get('retry-after'));
+      const retryAfterMs =
+        Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
+          ? retryAfterHeader * 1000
+          : undefined;
+      const kind =
+        res.status === 429
+          ? 'rate_limit'
+          : res.status === 401 || res.status === 403
+            ? 'auth'
+            : res.status >= 500
+              ? 'server'
+              : 'request';
+      throw new AiCallError(kind, `${provider.label} ${res.status}: ${raw.slice(0, 200)}`, {
+        status: res.status,
+        keyLabel: key.label,
+        retryAfterMs,
+      });
+    }
+
+    const parsed = JSON.parse(raw) as {
+      choices?: Array<{ message?: { content?: string } }>;
+      usage?: { prompt_tokens?: number; completion_tokens?: number };
+    };
+    usageTotals.requests += 1;
+    usageTotals.promptTokens += Number(parsed.usage?.prompt_tokens || 0);
+    usageTotals.outputTokens += Number(parsed.usage?.completion_tokens || 0);
+    return parsed.choices?.[0]?.message?.content ?? '';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function backoffMs(round: number): number {
   // ٢ ث → ٨ ث → ٣٢ ث (مع jitter عشان مفيش تصادم)
   const base = 2000 * 4 ** (round - 1);
@@ -409,105 +728,127 @@ function backoffMs(round: number): number {
 async function callOnce(
   request: ModelRequest,
   model: string,
-  key: KeyState
+  key: KeyState,
+  provider: ProviderState
 ): Promise<string> {
   const context: ModelTransportContext = {
     model,
     keyLabel: key.label,
     timeoutMs: getAiTimeoutMs(),
     thinkingLevel: getThinkingLevel(),
+    provider: provider.name,
   };
 
   if (overrideTransport) {
     return overrideTransport(request, context);
   }
-  return realGenerate(request, context, key);
+  if (provider.kind === 'gemini') {
+    return realGenerate(request, context, key);
+  }
+  return openAiGenerate(request, context, key, provider);
 }
 
 /**
- * نداء الموديل مع لف بين المفاتيح وإعادة محاولة.
+ * نداء الموديل عبر مجموعة المزودين: توزيع بالأحمال + لف بين المفاتيح + إعادة محاولة.
  * بيرمي AiCallError لو فشل كله — والمتصل بيعمل تأجيل للتعليق، مش رد ثابت.
  */
 export async function callModel(request: ModelRequest): Promise<ModelResult> {
-  const list = loadKeys();
-  if (list.length === 0) {
-    throw new AiCallError('not_configured', 'مفيش مفتاح Gemini متظبط على الخادم (GEMINI_API_KEYS)');
+  const pool = getPool();
+  if (pool.length === 0) {
+    throw new AiCallError(
+      'not_configured',
+      'مفيش أي مزود ذكاء اصطناعي متظبط على الخادم (GEMINI_API_KEYS أو <PROVIDER>_API_KEYS)'
+    );
   }
 
-  const models = [getAiModel(), ...getAiFallbackModels()];
   const maxAttempts = getAiMaxAttempts();
   let lastError: AiCallError | null = null;
   let totalAttempts = 0;
 
   for (let round = 1; round <= maxAttempts; round += 1) {
-    const triedThisRound = new Set<number>();
-    let roundStop = false;
-    let hardStop = false;
+    const tried = new Set<string>();
+    let attemptedThisRound = 0;
 
-    for (let keyTurn = 0; keyTurn < list.length; keyTurn += 1) {
-      if (roundStop || hardStop) break;
-      const key = pickKey(triedThisRound);
-      if (!key) break;
-      triedThisRound.add(key.index);
+    while (true) {
+      const candidate = pickCandidate(tried, runtime.now());
+      if (!candidate) break;
+      const { provider, key } = candidate;
+      tried.add(`${provider.name}#${key.index}`);
+      attemptedThisRound += 1;
       totalAttempts += 1;
+      provider.requests += 1;
 
-      let brokeOutOfModels = false;
-      for (const model of models) {
+      let providerBlocked = false;
+      for (const model of provider.models) {
         try {
-          const text = await callOnce(request, model, key);
+          const text = await callOnce(request, model, key, provider);
           if (!text || !text.trim()) {
             throw new AiCallError('empty_response', 'الموديل رجع نص فاضي', {
               keyLabel: key.label,
               retryAfterMs: 15_000,
             });
           }
+          const nowMs = runtime.now();
           key.failures = 0;
           key.cooldownUntil = 0;
-          key.successCount += 1;
           key.lastError = undefined;
+          key.successCount += 1;
+          provider.successCount += 1;
+          provider.lastError = undefined;
+          rollProviderWindows(provider, nowMs);
+          provider.minuteCount += 1;
+          provider.dayCount += 1;
           return { text, model, keyLabel: key.label, attempts: totalAttempts };
         } catch (err) {
           const error = classifyAiError(err, key.label);
+          const nowMs = runtime.now();
           key.failures += 1;
           key.lastError = error.message.slice(0, 200);
+          provider.lastError = `${provider.label}: ${error.message.slice(0, 160)}`;
           lastError = error;
 
           if (error.kind === 'rate_limit') {
-            key.cooldownUntil = runtime.now() + (error.retryAfterMs ?? 60_000);
+            const waitMs = error.retryAfterMs ?? 60_000;
+            if (waitMs >= 5 * 60_000) {
+              // الحصة اليومية خلصت: المزود كله يستريح لحد ما ترجع
+              rollProviderWindows(provider, nowMs);
+              provider.dayCount = provider.rpd > 0 ? provider.rpd : provider.dayCount + 1;
+            } else {
+              key.cooldownUntil = nowMs + waitMs;
+            }
           } else if (error.kind === 'auth') {
-            key.disabledUntil = runtime.now() + (error.retryAfterMs ?? 24 * 60 * 60 * 1000);
+            key.disabledUntil = nowMs + (error.retryAfterMs ?? 24 * 60 * 60 * 1000);
+          } else if (
+            error.kind === 'server' ||
+            error.kind === 'timeout' ||
+            error.kind === 'empty_response'
+          ) {
+            key.cooldownUntil = nowMs + (error.retryAfterMs ?? 30_000);
           }
 
           if (error.kind === 'request') {
-            // موديل مش متاح للمفتاح ده: جرّب الموديل اللي بعده
+            // موديل مش متاح للمزود ده: جرّب الموديل اللي بعده
             continue;
           }
 
-          brokeOutOfModels = true;
-
-          // مشكلة في الموديل نفسه: مفيش فايدة نلف على كل المفاتيح، نستنى ونعيد
-          if (error.kind === 'server' || error.kind === 'timeout' || error.kind === 'empty_response') {
-            roundStop = true;
-          }
+          // المزود نفسه تعبان: نروح لمزود تاني في نفس الجولة
+          providerBlocked = true;
           break;
         }
       }
 
-      // كل الموديلات رجّعت خطأ طلب (404/400) — مش هنحلّه بإعادة المحاولة
-      if (!brokeOutOfModels) {
-        hardStop = true;
-      }
+      if (providerBlocked) continue;
     }
 
-    if (hardStop) break;
-
     const nowMs = runtime.now();
-    const anyAvailable = keys.some((key) => isAvailable(key, nowMs));
-    if (!anyAvailable) {
-      const waitMs = Math.max(5_000, nextAvailableAt(nowMs) - nowMs);
+    const anyKeyReady = allKeys().some((key) => isKeyAvailable(key, nowMs));
+
+    // مفيش ولا مفتاح متاح دلوقتي: منستناش جوه الطلب — التعليق يتأجل ويترجع لوحده
+    if (!anyKeyReady || attemptedThisRound === 0) {
+      const waitMs = Math.max(5_000, nextAvailability(nowMs) - nowMs);
       throw new AiCallError(
         lastError?.kind ?? 'rate_limit',
-        lastError?.message || 'كل المفاتيح وصلت حدها',
+        lastError?.message || 'كل المزودين وصلوا حدهم',
         { retryAfterMs: waitMs, keyLabel: lastError?.keyLabel }
       );
     }
@@ -539,22 +880,41 @@ export interface AiKeyStatus {
   lastError?: string;
   keys: Array<{
     label: string;
+    provider: string;
     state: 'ready' | 'cooling' | 'disabled';
     retryAt?: string;
     failures: number;
     successCount: number;
   }>;
+  providers: AiProviderStatus[];
+}
+
+export interface AiProviderStatus {
+  name: string;
+  label: string;
+  kind: ProviderKind;
+  models: string[];
+  keysTotal: number;
+  keysActive: number;
+  usedToday: number;
+  dailyLimit: number;
+  minuteLimit: number;
+  remainingPct: number;
+  lastError?: string;
 }
 
 export function getAiKeyStatus(): AiKeyStatus {
-  const list = loadKeys();
+  const pool = getPool();
   const nowMs = runtime.now();
+  const list = pool.flatMap((provider) => provider.keys);
+
   const keysStatus = list.map((key) => {
     const readyAt = Math.max(key.cooldownUntil, key.disabledUntil);
     const state: 'ready' | 'cooling' | 'disabled' =
       key.disabledUntil > nowMs ? 'disabled' : key.cooldownUntil > nowMs ? 'cooling' : 'ready';
     return {
       label: key.label,
+      provider: key.provider,
       state,
       retryAt: readyAt > nowMs ? new Date(readyAt).toISOString() : undefined,
       failures: key.failures,
@@ -562,7 +922,24 @@ export function getAiKeyStatus(): AiKeyStatus {
     };
   });
 
-  const nextMs = nextAvailableAt(nowMs);
+  const providers: AiProviderStatus[] = pool.map((provider) => {
+    rollProviderWindows(provider, nowMs);
+    return {
+      name: provider.name,
+      label: provider.label,
+      kind: provider.kind,
+      models: [...provider.models],
+      keysTotal: provider.keys.length,
+      keysActive: provider.keys.filter((key) => isKeyAvailable(key, nowMs)).length,
+      usedToday: provider.dayCount,
+      dailyLimit: provider.rpd,
+      minuteLimit: provider.rpm,
+      remainingPct: Math.round(providerRemaining(provider, nowMs) * 100),
+      lastError: provider.lastError,
+    };
+  });
+
+  const nextMs = nextAvailability(nowMs);
   const lastError = list.map((key) => key.lastError).filter(Boolean).pop();
 
   return {
@@ -574,16 +951,18 @@ export function getAiKeyStatus(): AiKeyStatus {
     nextAvailableAt: nextMs > nowMs ? new Date(nextMs).toISOString() : undefined,
     lastError,
     keys: keysStatus,
+    providers,
   };
 }
 
 export function resetAiKeyCooldowns(): void {
-  const list = loadKeys();
-  for (const key of list) {
-    key.cooldownUntil = 0;
-    key.disabledUntil = 0;
-    key.failures = 0;
-    key.lastError = undefined;
+  for (const provider of getPool()) {
+    provider.lastError = undefined;
+    for (const key of provider.keys) {
+      key.cooldownUntil = 0;
+      key.disabledUntil = 0;
+      key.failures = 0;
+      key.lastError = undefined;
+    }
   }
-  cursor = 0;
 }

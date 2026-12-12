@@ -333,6 +333,32 @@ async function main(): Promise<void> {
     line(`[٧-${pass}] ${describe(hardLog)}`);
   }
 
+  // ٧: توزيع بين أكتر من مزود (pooling)
+  process.env.AI_PROVIDERS = 'gemini,groq';
+  process.env.GEMINI_RPD = '2';
+  process.env.GROQ_API_KEYS = 'dry_run_groq_key_aaaaaaaaaaaa';
+  process.env.GROQ_MODELS = 'qwen/qwen3.8-27b';
+  process.env.GROQ_RPD = '100';
+  const poolStatus = getAiKeyStatus();
+  const poolLog = await runComment({
+    title: 'توزيع المزودين — جيميني قرب يخلص',
+    commentId: 'c_pool',
+    commentText: '٨٨',
+    store,
+  });
+  line(
+    `[٨] توزيع المزودين: ${describe(poolLog)} · ${poolStatus.providers
+      .map((provider) => `${provider.name} (${provider.remainingPct}%)`)
+      .join(' · ')}`
+  );
+  const poolUsedSecondProvider = (callLog[callLog.length - 1]?.key || '').includes('Groq');
+  delete process.env.AI_PROVIDERS;
+  delete process.env.GEMINI_RPD;
+  delete process.env.GROQ_API_KEYS;
+  delete process.env.GROQ_MODELS;
+  delete process.env.GROQ_RPD;
+  resetAiKeyCooldowns();
+
   // ٧: من غير أي مفتاح
   delete process.env.GEMINI_API_KEYS;
   delete process.env.GEMINI_API_KEY;
@@ -343,7 +369,7 @@ async function main(): Promise<void> {
     commentText: '٤٠',
     store,
   });
-  line(`[٨] من غير مفاتيح: ${describe(noKeyLog)}`);
+  line(`[٩] من غير مفاتيح: ${describe(noKeyLog)}`);
 
   head('٣) سجل نداءات الموديل');
   callLog.forEach((entry, index) => {
@@ -397,6 +423,7 @@ async function main(): Promise<void> {
       shouldSendPostImage('auto', { postMessage: 'شوف الصورة دي وحل اللغز', commentText: 'الصورة دي صعبة' }),
     ],
     ['حد الرد الافتراضي ٤٠٠ توكن', getAiMaxOutputTokens() === 400],
+    ['لما مزود يقرب يخلص الطلبات تتحول للمزود التاني', poolUsedSecondProvider],
   ];
 
   let allPassed = true;
