@@ -25,8 +25,9 @@ import {
   renderReplyTemplate,
 } from './server/replyEngine.ts';
 import { isAiConfigured } from './server/aiEngine.ts';
+import { getAiKeyStatus, resetAiKeyCooldowns } from './server/aiClient.ts';
 import { readStore, sanitizePage, writeStore } from './server/store.ts';
-import type { StoredFacebookPage } from './server/store.ts';
+import type { StoredFacebookPage, StoreData } from './server/store.ts';
 
 const GRAPH_VERSION = 'v21.0';
 const GRAPH_BASE = `https://graph.facebook.com/${GRAPH_VERSION}`;
@@ -1331,6 +1332,28 @@ async function backfillOldUnansweredComments(
   }
 }
 
+function buildAiStatusPayload(store: StoreData) {
+  const keyStatus = getAiKeyStatus();
+  const deferredCount = Object.keys(store.aiRetry || {}).length;
+  return {
+    configured: keyStatus.configured,
+    inCooldown: keyStatus.configured && keyStatus.active === 0,
+    cooldownUntil: keyStatus.nextAvailableAt,
+    lastError: keyStatus.lastError || store.aiStatus.lastError,
+    totalAiGenerated: store.aiStatus.totalAiGenerated,
+    totalCacheServed: 0,
+    cachedCount: 0,
+    model: keyStatus.model,
+    keys: {
+      total: keyStatus.total,
+      active: keyStatus.active,
+      cooling: keyStatus.cooling,
+      list: keyStatus.keys,
+    },
+    deferredCount,
+  };
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
@@ -1340,10 +1363,6 @@ async function startServer() {
     const store = readStore();
     const appUrl = getAppUrl(req);
     const creds = getOAuthCredentials();
-    const cooldownUntilMs = store.aiStatus.cooldownUntil
-      ? new Date(store.aiStatus.cooldownUntil).getTime()
-      : 0;
-    const inCooldown = cooldownUntilMs > Date.now();
 
     res.json({
       oauthConfigured: Boolean(creds),
@@ -1360,15 +1379,7 @@ async function startServer() {
             connectedAt: store.userConnection.connectedAt,
           }
         : { connected: false },
-      aiStatus: {
-        configured: isAiConfigured(),
-        inCooldown,
-        cooldownUntil: inCooldown ? store.aiStatus.cooldownUntil : undefined,
-        lastError: store.aiStatus.lastError,
-        totalAiGenerated: store.aiStatus.totalAiGenerated,
-        totalCacheServed: store.aiStatus.totalCacheServed,
-        cachedCount: store.aiReplyCache.length,
-      },
+      aiStatus: buildAiStatusPayload(store),
       autoSweep: getAutoSweepSummary(store.autoReplyDelaySeconds),
       totalRepliesSent: store.totalRepliesSent,
       totalFailedReplies: store.totalFailedReplies,
@@ -1377,22 +1388,10 @@ async function startServer() {
 
   app.get('/api/auto-sweep/status', (_req: Request, res: Response) => {
     const store = readStore();
-    const cooldownUntilMs = store.aiStatus.cooldownUntil
-      ? new Date(store.aiStatus.cooldownUntil).getTime()
-      : 0;
-    const inCooldown = cooldownUntilMs > Date.now();
     res.json({
       autoReplyEnabled: store.autoReplyEnabled,
       autoReplyDelaySeconds: store.autoReplyDelaySeconds,
-      aiStatus: {
-        configured: isAiConfigured(),
-        inCooldown,
-        cooldownUntil: inCooldown ? store.aiStatus.cooldownUntil : undefined,
-        lastError: store.aiStatus.lastError,
-        totalAiGenerated: store.aiStatus.totalAiGenerated,
-        totalCacheServed: store.aiStatus.totalCacheServed,
-        cachedCount: store.aiReplyCache.length,
-      },
+      aiStatus: buildAiStatusPayload(store),
       autoSweep: getAutoSweepSummary(store.autoReplyDelaySeconds),
       totalRepliesSent: store.totalRepliesSent,
       totalFailedReplies: store.totalFailedReplies,
@@ -1421,8 +1420,8 @@ async function startServer() {
   app.put('/api/config/reply-delay', (req: Request, res: Response) => {
     const { delaySeconds } = req.body as { delaySeconds?: number };
     const parsed = Number(delaySeconds);
-    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 300) {
-      res.status(400).json({ error: 'يرجى إدخال فاصل زمني بين ١ و ٣٠٠ ثانية' });
+    if (!Number.isFinite(parsed) || parsed < 15 || parsed > 300) {
+      res.status(400).json({ error: 'يرجى إدخال فاصل زمني بين ١٥ و ٣٠٠ ثانية' });
       return;
     }
     const store = readStore();
@@ -1448,6 +1447,9 @@ async function startServer() {
     store.aiStatus.cooldownUntil = undefined;
     store.aiStatus.consecutiveQuotaHits = 0;
     store.aiStatus.lastError = undefined;
+    // إعادة فتح المفاتيح وطابور التأجيل عشان المحاولة تبدأ فورًا
+    resetAiKeyCooldowns();
+    store.aiRetry = {};
     writeStore(store);
     res.json({ ok: true });
   });

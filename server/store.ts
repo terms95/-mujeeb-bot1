@@ -23,6 +23,13 @@ export interface UserConnectionRecord {
   connectedAt: string;
 }
 
+export interface AiRetryState {
+  attempts: number;
+  nextAttemptAt: string;
+  lastError?: string;
+  exhausted?: boolean;
+}
+
 export interface AiStatusState {
   cooldownUntil?: string;
   lastError?: string;
@@ -43,6 +50,7 @@ export interface StoreData {
   spintaxHistory: Record<string, RotationState>;
   userConnection?: UserConnectionRecord;
   aiReplyCache: CachedAiReply[];
+  aiRetry: Record<string, AiRetryState>;
   aiStatus: AiStatusState;
   totalRepliesSent: number;
   totalFailedReplies: number;
@@ -71,6 +79,7 @@ function createInitialStore(): StoreData {
     autoReplyDelaySeconds: 15,
     spintaxHistory: {},
     aiReplyCache: [],
+    aiRetry: {},
     aiStatus: createInitialAiStatus(),
     totalRepliesSent: 0,
     totalFailedReplies: 0,
@@ -104,7 +113,7 @@ export function readStore(): StoreData {
       autoReplyDelaySeconds:
         typeof parsed.autoReplyDelaySeconds === 'number' &&
         Number.isFinite(parsed.autoReplyDelaySeconds)
-          ? Math.min(Math.max(Math.round(parsed.autoReplyDelaySeconds), 1), 300)
+          ? Math.min(Math.max(Math.round(parsed.autoReplyDelaySeconds), 15), 300)
           : 15,
       spintaxHistory:
         parsed.spintaxHistory && typeof parsed.spintaxHistory === 'object'
@@ -115,6 +124,18 @@ export function readStore(): StoreData {
           ? parsed.userConnection
           : undefined,
       aiReplyCache: Array.isArray(parsed.aiReplyCache) ? parsed.aiReplyCache : [],
+      aiRetry:
+        parsed.aiRetry && typeof parsed.aiRetry === 'object' && !Array.isArray(parsed.aiRetry)
+          ? Object.fromEntries(
+              Object.entries(parsed.aiRetry as Record<string, AiRetryState>).filter(
+                ([, value]) =>
+                  value &&
+                  typeof value === 'object' &&
+                  Number.isFinite(Number(value.attempts)) &&
+                  typeof value.nextAttemptAt === 'string'
+              )
+            )
+          : {},
       aiStatus:
         parsed.aiStatus && typeof parsed.aiStatus === 'object'
           ? {
@@ -149,6 +170,14 @@ export function writeStore(data: StoreData): void {
     repliedCommentIds: data.repliedCommentIds.slice(-5000),
     skippedCommentIds: (data.skippedCommentIds || []).slice(-5000),
     aiReplyCache: data.aiReplyCache.slice(0, 500),
+    aiRetry: Object.fromEntries(
+      Object.entries(data.aiRetry || {})
+        .sort(
+          (a, b) =>
+            new Date(b[1].nextAttemptAt).getTime() - new Date(a[1].nextAttemptAt).getTime()
+        )
+        .slice(0, 500)
+    ),
   };
   const tempPath = `${STORE_PATH}.tmp`;
   fs.writeFileSync(tempPath, JSON.stringify(trimmed, null, 2), 'utf8');

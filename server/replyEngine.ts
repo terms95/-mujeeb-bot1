@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import type { AutoReplyRule, ReplyLogEntry } from '../src/types/facebook.ts';
 import type { RotationState, StoreData, StoredFacebookPage } from './store.ts';
 import { readStore, writeStore } from './store.ts';
-import { generateAiOrCachedReply } from './aiEngine.ts';
+import { generateAiReply } from './aiEngine.ts';
+import { nowMs } from './clock.ts';
 
 const GRAPH_VERSION = 'v21.0';
 const GRAPH_BASE = `https://graph.facebook.com/${GRAPH_VERSION}`;
@@ -374,6 +375,70 @@ export async function graphPost(
   }
 }
 
+const AI_COMMENT_BACKOFF_MS = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000, 3 * 60 * 60_000];
+
+function getMaxAiAttemptsPerComment(): number {
+  const raw = Number(process.env.AI_MAX_COMMENT_ATTEMPTS);
+  if (Number.isFinite(raw) && raw >= 1) return Math.min(Math.round(raw), 10);
+  return 5;
+}
+
+export interface AiDeferralInfo {
+  attempts: number;
+  exhausted: boolean;
+  nextAttemptAt: string;
+  reason: string;
+  /** true لو الفشل حصل في المحاولة دي، false لو التعليق كان مؤجل من قبل */
+  fresh: boolean;
+}
+
+function recordAiFailure(
+  store: StoreData,
+  commentId: string,
+  reason: string,
+  retryAfterMs?: number
+): AiDeferralInfo {
+  const previous = store.aiRetry[commentId];
+  const attempts = (previous?.attempts ?? 0) + 1;
+  const maxAttempts = getMaxAiAttemptsPerComment();
+  const exhausted = attempts >= maxAttempts;
+  const backoff = AI_COMMENT_BACKOFF_MS[Math.min(attempts - 1, AI_COMMENT_BACKOFF_MS.length - 1)];
+  const waitMs = Math.max(backoff, retryAfterMs ?? 0);
+  const nextAttemptAt = new Date(nowMs() + (exhausted ? 0 : waitMs)).toISOString();
+
+  store.aiRetry[commentId] = {
+    attempts,
+    nextAttemptAt,
+    lastError: reason.slice(0, 200),
+    exhausted,
+  };
+  store.aiStatus.lastError = reason.slice(0, 180);
+
+  return { attempts, exhausted, nextAttemptAt, reason, fresh: true };
+}
+
+function clearAiFailure(store: StoreData, commentId: string): void {
+  if (store.aiRetry[commentId]) {
+    delete store.aiRetry[commentId];
+  }
+}
+
+function readAiDeferral(store: StoreData, commentId: string): AiDeferralInfo | null {
+  const entry = store.aiRetry[commentId];
+  if (!entry) return null;
+
+  const waitMs = new Date(entry.nextAttemptAt).getTime() - nowMs();
+  if (!entry.exhausted && waitMs <= 0) return null;
+
+  return {
+    attempts: entry.attempts,
+    exhausted: Boolean(entry.exhausted),
+    nextAttemptAt: entry.nextAttemptAt,
+    reason: entry.lastError || 'الذكاء الاصطناعي مش متاح دلوقتي',
+    fresh: false,
+  };
+}
+
 export async function processIncomingComment(
   input: IncomingCommentInput
 ): Promise<ReplyLogEntry | null> {
@@ -423,16 +488,27 @@ export async function processIncomingComment(
       Date.now() - new Date(input.commentCreatedTime).getTime() > sevenDaysMs
   );
 
+  type BuildReplyResult =
+    | {
+        ok: true;
+        publicReplyText: string;
+        privateReplyText: string;
+        replySource: 'rule' | 'ai';
+      }
+    | { ok: false; deferral: AiDeferralInfo };
+
   const buildReplyTexts = async (
     activeRule: AutoReplyRule,
     targetStore: StoreData
-  ): Promise<{
-    publicReplyText: string;
-    privateReplyText: string;
-    replySource: 'rule' | 'ai' | 'ai-cache' | 'fallback';
-  }> => {
+  ): Promise<BuildReplyResult> => {
     if (activeRule.replyType === 'ai') {
-      const aiRes = await generateAiOrCachedReply({
+      // لو التعليق ده اتأجل قبل كده، منبعتش حاجة ونستنى ميعاده
+      const pending = readAiDeferral(targetStore, commentId);
+      if (pending) {
+        return { ok: false, deferral: pending };
+      }
+
+      const aiRes = await generateAiReply({
         rule: activeRule,
         pageId: page.id,
         pageName: page.name,
@@ -442,12 +518,28 @@ export async function processIncomingComment(
         commenterName,
         commentText,
         wantPrivateReply: Boolean(activeRule.sendPrivateReply && !isOlderThanSevenDays),
-        store: targetStore,
       });
+
+      if (!aiRes.ok) {
+        // مفيش رد ثابت بديل: التعليق بيتأجل ويتعاد، أو يتسجل فشل بعد آخر محاولة
+        const deferral = recordAiFailure(
+          targetStore,
+          commentId,
+          aiRes.error,
+          aiRes.retryAfterMs
+        );
+        return { ok: false, deferral };
+      }
+
+      clearAiFailure(targetStore, commentId);
+      targetStore.aiStatus.lastError = undefined;
+      targetStore.aiStatus.totalAiGenerated += 1;
+
       return {
+        ok: true,
         publicReplyText: aiRes.publicReplyText,
         privateReplyText: aiRes.privateReplyText,
-        replySource: aiRes.replySource,
+        replySource: 'ai',
       };
     }
 
@@ -470,6 +562,7 @@ export async function processIncomingComment(
         : '';
 
     return {
+      ok: true,
       publicReplyText: publicText,
       privateReplyText: privateText,
       replySource: 'rule',
@@ -481,12 +574,13 @@ export async function processIncomingComment(
   let privateReplyText = '';
   let replySource: 'rule' | 'ai' | 'ai-cache' | 'fallback' = 'rule';
 
-  let status: 'replied' | 'failed' = 'replied';
+  let status: 'replied' | 'failed' | 'skipped' = 'replied';
   let errorMessage: string | undefined;
   let fatalError = false;
   let deletedObject = false;
   let liked = false;
   let abortedBeforeSend = false;
+  let aiDeferral: AiDeferralInfo | null = null;
   let updatedStoreFromSend: StoreData | null = null;
 
   if (page.mode === 'live' && page.accessToken && source !== 'tester') {
@@ -543,6 +637,16 @@ export async function processIncomingComment(
           matchCommentAgainstRules(commentText, page.id, postId, freshStore.rules) || matchedRule;
         const generated = await buildReplyTexts(latestRule, freshStore);
 
+        if (!generated.ok) {
+          return {
+            aborted: false as const,
+            deferred: true as const,
+            deferral: generated.deferral,
+            latestRule,
+            freshStore,
+          };
+        }
+
         const errors: string[] = [];
         let commentLiked = false;
         let hitFatal = false;
@@ -583,6 +687,7 @@ export async function processIncomingComment(
 
         return {
           aborted: false as const,
+          deferred: false as const,
           errors,
           liked: commentLiked,
           fatal: hitFatal,
@@ -601,6 +706,17 @@ export async function processIncomingComment(
 
     if (sendResult.aborted) {
       abortedBeforeSend = true;
+    } else if (sendResult.deferred) {
+      aiDeferral = sendResult.deferral;
+      effectiveRule = sendResult.latestRule;
+      updatedStoreFromSend = sendResult.freshStore;
+      status = aiDeferral.exhausted ? 'failed' : 'skipped';
+      replySource = effectiveRule.replyType === 'ai' ? 'ai' : 'rule';
+      errorMessage = aiDeferral.exhausted
+        ? `تعذر الرد بالذكاء الاصطناعي بعد ${aiDeferral.attempts} محاولات — لم يُرسل أي رد: ${aiDeferral.reason}`
+        : `مؤجل (محاولة ${aiDeferral.attempts}): ${aiDeferral.reason} — هيتعاد بعد ${new Date(
+            aiDeferral.nextAttemptAt
+          ).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })}`;
     } else {
       liked = sendResult.liked;
       fatalError = sendResult.fatal;
@@ -628,13 +744,27 @@ export async function processIncomingComment(
   } else {
     // Sandbox or tester mode preview
     const generated = await buildReplyTexts(matchedRule, store);
-    publicReplyText = generated.publicReplyText;
-    privateReplyText = generated.privateReplyText;
-    replySource = generated.replySource;
-    liked = matchedRule.likeComment;
+    if (generated.ok) {
+      publicReplyText = generated.publicReplyText;
+      privateReplyText = generated.privateReplyText;
+      replySource = generated.replySource;
+      liked = matchedRule.likeComment;
+    } else {
+      aiDeferral = generated.deferral;
+      status = generated.deferral.exhausted ? 'failed' : 'skipped';
+      replySource = matchedRule.replyType === 'ai' ? 'ai' : 'rule';
+      errorMessage = generated.deferral.exhausted
+        ? `تعذر الرد بالذكاء الاصطناعي بعد ${generated.deferral.attempts} محاولات — لم يُرسل أي رد: ${generated.deferral.reason}`
+        : `مؤجل (محاولة ${generated.deferral.attempts}): ${generated.deferral.reason}`;
+    }
   }
 
   if (abortedBeforeSend) {
+    return null;
+  }
+
+  // التعليق مؤجل من محاولة سابقة: منسجلش سطر جديد كل ٢٠ ثانية، ببساطة بيستنى
+  if (aiDeferral && !aiDeferral.fresh && source !== 'tester') {
     return null;
   }
 
@@ -684,6 +814,7 @@ export async function processIncomingComment(
     };
     if (effectiveRule.replyType === 'ai') {
       persistStore.aiReplyCache = sourceStore.aiReplyCache;
+      persistStore.aiRetry = { ...persistStore.aiRetry, ...sourceStore.aiRetry };
       persistStore.aiStatus = sourceStore.aiStatus;
     }
   }
@@ -698,6 +829,11 @@ export async function processIncomingComment(
       );
     } else if (deletedObject) {
       // Do not keep retrying deleted/non-existent Facebook comments every 20s
+      if (!persistStore.skippedCommentIds.includes(commentId)) {
+        persistStore.skippedCommentIds.push(commentId);
+      }
+    } else if (aiDeferral?.exhausted) {
+      // استنفد المحاولات: يتسجل فشل ومش بنبعت أي رد، ومش بنلف عليه كل ٢٠ ثانية
       if (!persistStore.skippedCommentIds.includes(commentId)) {
         persistStore.skippedCommentIds.push(commentId);
       }

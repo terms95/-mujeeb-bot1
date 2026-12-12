@@ -96,6 +96,20 @@ export interface AiStatusSummary {
   totalAiGenerated: number;
   totalCacheServed: number;
   cachedCount: number;
+  model?: string;
+  deferredCount?: number;
+  keys?: {
+    total: number;
+    active: number;
+    cooling: number;
+    list?: Array<{
+      label: string;
+      state: 'ready' | 'cooling' | 'disabled';
+      retryAt?: string;
+      failures: number;
+      successCount: number;
+    }>;
+  };
 }
 
 export interface LiveReplyProgressItem {

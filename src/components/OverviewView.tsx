@@ -213,9 +213,9 @@ export function OverviewView({
                     <Sparkles className="h-3.5 w-3.5 text-blue-600" />
                     <span>
                       {aiStatus.inCooldown
-                        ? 'الذكاء الاصطناعي في تهدئة (يعمل عبر الذاكرة المخزنة)'
+                        ? 'الذكاء الاصطناعي في تهدئة (الردود مؤجلة، مفيش رد ثابت)'
                         : aiStatus.configured
-                        ? `الرد الذكي جاهز (${aiStatus.cachedCount} رد مخزن)`
+                        ? `الرد الذكي جاهز (${aiStatus.keys?.active ?? 0} مفتاح شغال)`
                         : 'الرد الذكي بانتظار التفعيل'}
                     </span>
                   </span>

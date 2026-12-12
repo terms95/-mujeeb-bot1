@@ -317,12 +317,12 @@ export function SettingsView({ config, onRefreshConfig, onNotify }: SettingsView
         <form onSubmit={handleSaveReplyDelay} className="flex flex-wrap items-end gap-3 p-6">
           <div className="min-w-[200px] flex-1">
             <label htmlFor="auto-reply-delay-input" className="block text-xs font-medium text-slate-700">
-              الفاصل الفعلي بين الردود التلقائية على التعليقات القديمة والجديدة (من ١ إلى ٣٠٠ ثانية)
+              الفاصل الفعلي بين الردود التلقائية على التعليقات القديمة والجديدة (من ١٥ إلى ٣٠٠ ثانية)
             </label>
             <input
               id="auto-reply-delay-input"
               type="number"
-              min={1}
+              min={15}
               max={300}
               step={1}
               value={replyDelayInput}
@@ -526,16 +526,16 @@ export function SettingsView({ config, onRefreshConfig, onNotify }: SettingsView
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-6 py-4">
           <div>
             <h2 className="text-base font-semibold text-slate-900">
-              الرد بالذكاء الاصطناعي وذاكرة الردود الاحتياطية
+              الرد بالذكاء الاصطناعي
             </h2>
             <p className="mt-0.5 text-xs text-slate-500">
-              تخزين تلقائي لكل رد يولّده الذكاء الاصطناعي لاستخدامه عند بلوغ حدود الاستخدام المؤقتة حتى عودته
+              كل رد بيتولّد وقت التعليق. لو النداء فشل، التعليق بيتأجل ويتعاد — مفيش رد جاهز بيتبعت مكانه.
             </p>
           </div>
           {config.aiStatus?.inCooldown ? (
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700">
               <Database className="h-4 w-4" />
-              <span>تهدئة مؤقتة · يعمل من الذاكرة</span>
+              <span>المفاتيح في تهدئة · الردود مؤجلة</span>
             </span>
           ) : config.aiStatus?.configured ? (
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
@@ -559,15 +559,15 @@ export function SettingsView({ config, onRefreshConfig, onNotify }: SettingsView
               </p>
             </div>
             <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-3">
-              <p className="text-xs text-slate-500">ردود مخدومة من الذاكرة</p>
+              <p className="text-xs text-slate-500">ردود مؤجلة في الطابور</p>
               <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-slate-900">
-                {config.aiStatus?.totalCacheServed ?? 0}
+                {config.aiStatus?.deferredCount ?? 0}
               </p>
             </div>
             <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-3">
-              <p className="text-xs text-slate-500">الردود المخزنة حالياً</p>
+              <p className="text-xs text-slate-500">مفاتيح شغالة</p>
               <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-blue-700">
-                {config.aiStatus?.cachedCount ?? 0}
+                {config.aiStatus?.keys?.active ?? 0}
               </p>
             </div>
           </div>
@@ -576,7 +576,7 @@ export function SettingsView({ config, onRefreshConfig, onNotify }: SettingsView
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
               <div>
                 <p className="font-semibold">
-                  تم تفعيل وضع التهدئة المؤقتة — يرد النظام الآن من الذاكرة المخزنة تلقائياً
+                  كل مفاتيح الذكاء الاصطناعي في تهدئة مؤقتة — التعليقات الجديدة بتتأجل وهتتعاد لوحدها
                 </p>
                 {config.aiStatus.cooldownUntil && (
                   <p className="mt-0.5 tabular-nums">
@@ -641,7 +641,7 @@ export function SettingsView({ config, onRefreshConfig, onNotify }: SettingsView
                 <p className="p-4 text-xs text-slate-500">جاري تحميل الذاكرة المخزنة...</p>
               ) : aiCache.length === 0 ? (
                 <p className="p-4 text-xs text-slate-500">
-                  لا توجد ردود مخزنة بعد. كل رد يتم توليده بالذكاء الاصطناعي يُحفظ هنا تلقائياً.
+                  مفيش تعليقات مؤجلة دلوقتي.
                 </p>
               ) : (
                 <ul className="max-h-72 divide-y divide-slate-200 overflow-y-auto">
