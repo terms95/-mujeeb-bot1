@@ -149,6 +149,34 @@ export function getAiMaxAttempts(): number {
   return 3;
 }
 
+/* ------------------------------------------------------------------ */
+/* حد طول الرد وعدّاد الاستهلاك                                        */
+/* ------------------------------------------------------------------ */
+
+export function getAiMaxOutputTokens(): number {
+  const raw = Number(process.env.AI_MAX_OUTPUT_TOKENS);
+  if (Number.isFinite(raw) && raw >= 64 && raw <= 8192) return Math.round(raw);
+  return 400;
+}
+
+export interface AiUsageTotals {
+  requests: number;
+  promptTokens: number;
+  outputTokens: number;
+}
+
+const usageTotals: AiUsageTotals = { requests: 0, promptTokens: 0, outputTokens: 0 };
+
+export function getAiUsageTotals(): AiUsageTotals {
+  return { ...usageTotals };
+}
+
+export function resetAiUsageTotals(): void {
+  usageTotals.requests = 0;
+  usageTotals.promptTokens = 0;
+  usageTotals.outputTokens = 0;
+}
+
 function getThinkingLevel(): ThinkingLevel {
   const raw = (process.env.GEMINI_THINKING_LEVEL || 'low').trim().toLowerCase();
   if (raw === 'medium') return ThinkingLevel.MEDIUM;
@@ -316,6 +344,8 @@ export interface ModelRequest {
   systemInstruction: string;
   parts: ModelPart[];
   responseSchema: unknown;
+  /** حد أقصى لتوكنز الرد. الافتراضي من AI_MAX_OUTPUT_TOKENS */
+  maxOutputTokens?: number;
 }
 
 export interface ModelTransportContext {
@@ -355,8 +385,15 @@ async function realGenerate(
       thinkingConfig: { thinkingLevel: context.thinkingLevel },
       responseMimeType: 'application/json',
       responseSchema: request.responseSchema as never,
+      maxOutputTokens: request.maxOutputTokens ?? getAiMaxOutputTokens(),
     },
   });
+
+  const usage = response.usageMetadata;
+  usageTotals.requests += 1;
+  usageTotals.promptTokens += Number(usage?.promptTokenCount || 0);
+  usageTotals.outputTokens +=
+    Number(usage?.candidatesTokenCount || 0) + Number(usage?.thoughtsTokenCount || 0);
 
   return response.text ?? '';
 }

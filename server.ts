@@ -24,8 +24,14 @@ import {
   processIncomingComment,
   renderReplyTemplate,
 } from './server/replyEngine.ts';
-import { isAiConfigured } from './server/aiEngine.ts';
-import { getAiKeyStatus, resetAiKeyCooldowns } from './server/aiClient.ts';
+import { getImagePolicy, isAiConfigured } from './server/aiEngine.ts';
+import {
+  getAiKeyStatus,
+  getAiMaxOutputTokens,
+  getAiUsageTotals,
+  resetAiKeyCooldowns,
+  resetAiUsageTotals,
+} from './server/aiClient.ts';
 import { readStore, sanitizePage, writeStore } from './server/store.ts';
 import type { StoredFacebookPage, StoreData } from './server/store.ts';
 
@@ -1351,6 +1357,9 @@ function buildAiStatusPayload(store: StoreData) {
       list: keyStatus.keys,
     },
     deferredCount,
+    imagePolicy: getImagePolicy(),
+    maxOutputTokens: getAiMaxOutputTokens(),
+    usage: getAiUsageTotals(),
   };
 }
 

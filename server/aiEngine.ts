@@ -150,6 +150,38 @@ export type AiReplyResult =
       retryAfterMs: number;
     };
 
+/* ------------------------------------------------------------------ */
+/* هل نبعت صورة المنشور للموديل؟                                       */
+/* ------------------------------------------------------------------ */
+
+export type ImagePolicy = 'auto' | 'always' | 'never';
+
+export function getImagePolicy(): ImagePolicy {
+  const raw = (process.env.AI_SEND_POST_IMAGE || 'auto').trim().toLowerCase();
+  if (raw === 'always' || raw === 'never') return raw;
+  return 'auto';
+}
+
+const IMAGE_HINT_RE =
+  /(صورة|الصوره|شكل|الشكل|رسم|مرسوم|مرسومة|مرسومه|فوق|تحت|قدامك|أمامك|امامك|اللي في|photo|image|picture)/i;
+
+/**
+ * سياسة auto: الصورة تتبعت بس لو المنشور مش فيه نص كفاية (يعني الصورة هي السؤال)،
+ * أو التعليق/القاعدة بيتكلموا عن حاجة في الصورة. غير كده بنوفّر توكنز الصورة.
+ */
+export function shouldSendPostImage(
+  policy: ImagePolicy,
+  params: { postMessage?: string; commentText: string; rulePrompt?: string }
+): boolean {
+  if (policy === 'never') return false;
+  if (policy === 'always') return true;
+  const postText = (params.postMessage || '').trim();
+  if (postText.length < 40) return true;
+  if (IMAGE_HINT_RE.test(params.commentText || '')) return true;
+  if (params.rulePrompt && IMAGE_HINT_RE.test(params.rulePrompt)) return true;
+  return false;
+}
+
 export async function generateAiReply(params: AiReplyParams): Promise<AiReplyResult> {
   const {
     rule,
@@ -162,7 +194,13 @@ export async function generateAiReply(params: AiReplyParams): Promise<AiReplyRes
     wantPrivateReply,
   } = params;
 
-  const imagePart = await fetchImagePart(postImageUrl);
+  const imagePolicy = getImagePolicy();
+  const sendImage = shouldSendPostImage(imagePolicy, {
+    postMessage,
+    commentText,
+    rulePrompt: rule.aiPrompt,
+  });
+  const imagePart = sendImage ? await fetchImagePart(postImageUrl) : null;
 
   const promptText = buildCommentPrompt({
     postId,

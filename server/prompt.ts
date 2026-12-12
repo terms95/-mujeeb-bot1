@@ -51,7 +51,7 @@ export function buildCommentPrompt(params: {
   if (params.postId) lines.push(`معرّف المنشور: ${params.postId}`);
 
   if (params.postMessage?.trim()) {
-    lines.push(`نص المنشور اللي بيتكلم عنه التعليق: "${params.postMessage.trim().slice(0, 1500)}"`);
+    lines.push(`نص المنشور اللي بيتكلم عنه التعليق: "${params.postMessage.trim().slice(0, 700)}"`);
   } else {
     lines.push('المنشور ملوش نص، اعتمد على الصورة المرفقة ونص التعليق.');
   }
@@ -61,12 +61,12 @@ export function buildCommentPrompt(params: {
   }
 
   lines.push(`اسم صاحب التعليق: ${params.commenterName}`);
-  lines.push(`نص التعليق: "${params.commentText}"`);
+  lines.push(`نص التعليق: "${params.commentText.trim().slice(0, 400)}"`);
 
   if (params.rulePrompt?.trim()) {
     lines.push('');
     lines.push('تعليمات القاعدة الخاصة بالصفحة (لو تعارضت مع القواعد العامة، القواعد العامة بتاعة عدم ذكر الحل في الكومنت هي اللي تلتزم):');
-    lines.push(params.rulePrompt.trim());
+    lines.push(params.rulePrompt.trim().slice(0, 500));
   }
 
   lines.push('');

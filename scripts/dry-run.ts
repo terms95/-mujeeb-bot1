@@ -14,6 +14,7 @@
 import { setClock } from '../server/clock.ts';
 import {
   getAiKeyStatus,
+  getAiMaxOutputTokens,
   resetAiKeyCooldowns,
   setAiRuntime,
   setModelTransport,
@@ -21,6 +22,7 @@ import {
   type ModelTransportContext,
 } from '../server/aiClient.ts';
 import { buildCommentPrompt, buildSystemPrompt } from '../server/prompt.ts';
+import { shouldSendPostImage } from '../server/aiEngine.ts';
 import { matchCommentAgainstRules, processIncomingComment } from '../server/replyEngine.ts';
 import type { StoreData } from '../server/store.ts';
 import type { AutoReplyRule } from '../src/types/facebook.ts';
@@ -383,6 +385,18 @@ async function main(): Promise<void> {
       'المفاتيح بتلف (أكتر من مفتاح استخدم)',
       new Set(callLog.map((entry) => entry.key)).size > 1,
     ],
+    [
+      'صورة المنشور مش بتتبعت لما مش محتاجة',
+      !shouldSendPostImage('auto', {
+        postMessage: 'لغز: حاجة بتطير ومش عندها جناح، إيه هي؟ اكتبوا توقعاتكم في الكومنتات',
+        commentText: 'تمام يا معلم',
+      }),
+    ],
+    [
+      'صورة المنشور بتتبعت لما التعليق بيشاور عليها',
+      shouldSendPostImage('auto', { postMessage: 'شوف الصورة دي وحل اللغز', commentText: 'الصورة دي صعبة' }),
+    ],
+    ['حد الرد الافتراضي ٤٠٠ توكن', getAiMaxOutputTokens() === 400],
   ];
 
   let allPassed = true;
